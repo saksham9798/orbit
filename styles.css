@@ -63,7 +63,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .topbar-left, .topbar-right, .model-picker { display: flex; align-items: center; }
 .model-picker { gap: 9px; }
 .model-sparkle { color: var(--violet); font-size: 16px; }
-.model-name { color: #3a3848; font-size: 12px; font-weight: 600; }
+.model-name { max-width: 220px; overflow: hidden; color: #3a3848; font-size: 12px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .free-pill { padding: 4px 6px 3px; border-radius: 5px; background: #ecf8f2; color: #4a9d77; font-size: 8px; font-weight: 700; letter-spacing: .5px; }
 .topbar-right { gap: 11px; }
 .connection-status { display: inline-flex; align-items: center; gap: 7px; color: #838291; font-size: 10px; }
@@ -223,7 +223,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .topbar { flex-basis: 60px; padding: 0 14px; }
   .topbar-left { gap: 4px; }
   .model-picker { gap: 6px; }
-  .model-name { font-size: 11px; }
+  .model-name { max-width: 28vw; font-size: 11px; }
   .topbar-right { gap: 4px; }
   .connection-status { gap: 5px; font-size: 9px; }
   .settings-top-button { width: 34px; height: 34px; }

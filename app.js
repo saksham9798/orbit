@@ -1,8 +1,21 @@
-const CHAT_API_URL = "https://text.pollinations.ai/openai";
+const AI_HORDE_API_BASE = "https://aihorde.net/api/v2";
+const AI_HORDE_ANONYMOUS_KEY = "0000000000";
+const AI_HORDE_CLIENT_AGENT = "Orbit:1.0";
 const CHAT_STORAGE_KEY = "orbit.chat-history.v1";
-const CHAT_MODEL_ID = "openai-fast";
-const MODEL_CONTEXT_LIMIT = 131072;
-const MAX_RESPONSE_TOKENS = 1200;
+const MAX_PROMPT_CHARS = 16000;
+const MAX_RESPONSE_TOKENS = 1024;
+const MIN_RESPONSE_TOKENS = 256;
+const MAX_RESPONSE_CONTINUATIONS = 6;
+const MAX_CONTEXT_TOKENS = 4096;
+const MAX_REQUEST_KUDOS = 200;
+const CHAT_POLL_INTERVAL_MS = 5000;
+const CHAT_TIMEOUT_MS = 180000;
+const CHAT_MODEL_PREFERENCES = [
+  "koboldcpp/gemma-4-12B-it",
+  "koboldcpp/gemma-4-E4B-it",
+  "koboldcpp/Apertus-v1.5-8B",
+  "Qwen/Qwen3.8-Flash-Next",
+];
 const SYSTEM_PROMPT = "You are Orbit, a helpful assistant. Give clear, accurate answers, explain your reasoning when it helps, and say when you are unsure.";
 const WEATHER_CODE_DESCRIPTIONS = {
   0: "clear sky",
@@ -57,7 +70,7 @@ const elements = {
   tokenAvailable: document.querySelector("#tokenAvailable"),
   status: document.querySelector("#connectionStatus"),
   statusText: document.querySelector("#statusText"),
-  modelBadge: document.querySelector("#modelBadge"),
+  modelName: document.querySelector(".model-name"),
   settingsModal: document.querySelector("#settingsModal"),
   toast: document.querySelector("#toast"),
 };
@@ -441,10 +454,6 @@ function attachmentContext(files) {
     .join("\n\n");
 }
 
-function estimateTokens(text) {
-  return Math.ceil(Array.from(text).length / 4);
-}
-
 function updateTokenMeter() {
   const chat = activeChat();
   const draft = elements.messageInput.value.trim();
@@ -464,15 +473,13 @@ function updateTokenMeter() {
       ].filter(Boolean).join("\n\n"),
     }] : []),
   ];
-  const used = hasDraft || chat?.messages.length
-    ? messages.reduce((total, message) => total + estimateTokens(`${message.role}\n${message.content}`) + 4, 0)
-    : 0;
-  const available = Math.max(0, MODEL_CONTEXT_LIMIT - used - MAX_RESPONSE_TOKENS);
-  const percentage = Math.min(100, (used / MODEL_CONTEXT_LIMIT) * 100);
-  elements.tokenUsageLabel.textContent = `~${used.toLocaleString()} / ${MODEL_CONTEXT_LIMIT.toLocaleString()} tokens`;
+  const used = hasDraft || chat?.messages.length ? JSON.stringify(messages).length : 0;
+  const available = Math.max(0, MAX_PROMPT_CHARS - used);
+  const percentage = Math.min(100, (used / MAX_PROMPT_CHARS) * 100);
+  elements.tokenUsageLabel.textContent = `~${used.toLocaleString()} / ${MAX_PROMPT_CHARS.toLocaleString()} characters`;
   elements.tokenAvailable.textContent = `~${available.toLocaleString()} available`;
   elements.tokenMeter.style.width = `${percentage}%`;
-  elements.tokenUsage.setAttribute("aria-valuenow", String(Math.min(MODEL_CONTEXT_LIMIT, used)));
+  elements.tokenUsage.setAttribute("aria-valuenow", String(Math.min(MAX_PROMPT_CHARS, used)));
 }
 
 function addChatMessage(chat, role, content, attachments = [], context = "") {
@@ -484,63 +491,228 @@ function addChatMessage(chat, role, content, attachments = [], context = "") {
   });
 }
 
-async function streamResponse(response, onText) {
-  if (!response.body) {
-    const payload = await response.json();
-    const text = payload.choices?.[0]?.message?.content;
-    if (typeof text !== "string") throw new Error("The model returned an empty response.");
-    onText(text);
-    return text;
+async function getApiError(response) {
+  let body = "";
+  try {
+    body = await response.text();
+  } catch (error) {
+    console.warn("AI Horde error response could not be read:", error);
   }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let result = "";
-  let done = false;
-  while (!done) {
-    const chunk = await reader.read();
-    buffer += decoder.decode(chunk.value || new Uint8Array(), { stream: !chunk.done });
-    const lines = buffer.split(/\r?\n/);
-    buffer = lines.pop() || "";
-    for (const line of lines) {
-      if (!line.startsWith("data:")) continue;
-      const data = line.slice(5).trim();
-      if (!data || data === "[DONE]") {
-        if (data === "[DONE]") done = true;
-        continue;
-      }
-      let event;
-      try {
-        event = JSON.parse(data);
-      } catch (error) {
-        console.warn("Skipping an unparseable model stream event:", error);
-        continue;
-      }
-      if (event.error?.message) throw new Error(event.error.message);
-      const delta = event.choices?.[0]?.delta?.content;
-      if (typeof delta === "string" && delta) {
-        result += delta;
-        onText(result);
-      }
-    }
-    if (chunk.done) done = true;
+  let payload = {};
+  try {
+    payload = body ? JSON.parse(body) : {};
+  } catch (error) {
+    payload = { message: body };
   }
-  if (!result.trim()) throw new Error("The model returned an empty response.");
-  return result;
+  const message = typeof payload?.error === "string"
+    ? payload.error
+    : payload?.message || payload?.error?.message || "";
+  const code = payload?.rc || payload?.code || "";
+  let errorMessage = `AI Horde returned an error (${response.status}).`;
+  if (response.status === 401) errorMessage = "AI Horde rejected its public anonymous key. Please try again later.";
+  else if (response.status === 403 && code === "NoEligibleWorker") {
+    errorMessage = "No compatible community AI workers are online right now. Please try again later.";
+  } else if (response.status === 429) {
+    errorMessage = "The community AI service is busy. Please wait a moment and try again.";
+  } else if (response.status === 503) {
+    errorMessage = "The community AI service is temporarily unavailable. Please try again later.";
+  } else if (code === "ChatKudosCapExceeded") {
+    errorMessage = "This request exceeds the anonymous service limit. Shorten the conversation or remove some files, then try again.";
+  } else if (typeof message === "string" && message && !/<[^>]+>/.test(message)) {
+    errorMessage = message;
+  }
+  const error = new Error(errorMessage);
+  if (code) error.code = code;
+  error.status = response.status;
+  const retryAfterSeconds = Number(response.headers.get("Retry-After"));
+  if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
+    error.retryAfterMs = Math.min(retryAfterSeconds * 1000, 60000);
+  }
+  return error;
 }
 
-function displayApiError(response, payload) {
-  const message = payload?.error?.message || payload?.message;
-  if (response.status === 402) {
-    const retryAfter = Number(response.headers.get("Retry-After"));
-    const wait = Number.isFinite(retryAfter) && retryAfter > 0
-      ? ` Try again in about ${Math.ceil(retryAfter)} seconds.`
-      : " Wait about 30 seconds, then try again.";
-    return `The free API is limited to one request every 30 seconds per IP.${wait}`;
+async function getChatModel(signal) {
+  const params = new URLSearchParams({
+    type: "text",
+    chat: "true",
+    min_count: "1",
+    model_state: "known",
+  });
+  const response = await fetch(`${AI_HORDE_API_BASE}/status/models?${params}`, {
+    headers: { "Client-Agent": AI_HORDE_CLIENT_AGENT },
+    signal,
+  });
+  if (!response.ok) throw await getApiError(response);
+  const models = await response.json();
+  const preferenceOrder = new Map(CHAT_MODEL_PREFERENCES.map((name, index) => [name, index]));
+  const candidates = models
+    .filter((model) => (
+      preferenceOrder.has(model.name)
+      && model.chat?.workers > 0
+      && model.chat.max_context_length >= MAX_CONTEXT_TOKENS
+      && model.chat.max_length >= MIN_RESPONSE_TOKENS
+    ))
+    .sort((a, b) => (
+      Number(b.chat.max_length >= MAX_RESPONSE_TOKENS) - Number(a.chat.max_length >= MAX_RESPONSE_TOKENS)
+      || a.eta - b.eta
+      || preferenceOrder.get(a.name) - preferenceOrder.get(b.name)
+    ));
+  if (!candidates.length) {
+    throw new Error("No supported community chat workers are online right now. Please try again later.");
   }
-  if (response.status === 429) return "The free AI service is busy. Please wait a moment and try again.";
-  if (response.status === 413) return "Your request is too large. Remove some files or shorten the conversation.";
-  return message || `The free AI service returned an error (${response.status}).`;
+  return candidates[0];
+}
+
+function waitForChatPoll(signal, delayMs = CHAT_POLL_INTERVAL_MS) {
+  return new Promise((resolve, reject) => {
+    let timeout;
+    const onAbort = () => {
+      clearTimeout(timeout);
+      signal.removeEventListener("abort", onAbort);
+      reject(new DOMException("The response was stopped.", "AbortError"));
+    };
+    timeout = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, delayMs);
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
+async function cancelChatRequest(requestId) {
+  try {
+    const response = await fetch(`${AI_HORDE_API_BASE}/generate/chat/status/${requestId}`, {
+      method: "DELETE",
+      headers: {
+        apikey: AI_HORDE_ANONYMOUS_KEY,
+        "Client-Agent": AI_HORDE_CLIENT_AGENT,
+      },
+    });
+    if (!response.ok) {
+      console.warn(`AI Horde could not cancel request ${requestId} (${response.status}).`);
+    }
+  } catch (error) {
+    console.warn(`AI Horde request ${requestId} could not be cancelled:`, error);
+  }
+}
+
+async function requestChatGeneration(model, messages, maxTokens, signal, deadline, rateLimitRetries = 0) {
+  const response = await fetch(`${AI_HORDE_API_BASE}/generate/chat/async`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      apikey: AI_HORDE_ANONYMOUS_KEY,
+      "Client-Agent": AI_HORDE_CLIENT_AGENT,
+    },
+    body: JSON.stringify({
+      model: model.name,
+      messages,
+      max_tokens: maxTokens,
+      temperature: 0.6,
+      horde: {
+        trusted_workers: true,
+        validated_backends: true,
+        max_context_length: MAX_CONTEXT_TOKENS,
+        context_fit: "truncate_oldest",
+        max_kudos: MAX_REQUEST_KUDOS,
+      },
+    }),
+    signal,
+  });
+  if (!response.ok) {
+    const error = await getApiError(response);
+    if (error.status === 429 && rateLimitRetries < 1) {
+      const retryDelay = error.retryAfterMs || 10000;
+      if (Date.now() + retryDelay < deadline) {
+        setStatus(`The service is busy. Retrying in ${Math.ceil(retryDelay / 1000)} seconds…`);
+        await waitForChatPoll(signal, retryDelay);
+        return requestChatGeneration(model, messages, maxTokens, signal, deadline, rateLimitRetries + 1);
+      }
+    }
+    if (error.code === "ChatKudosCapExceeded" && maxTokens > MIN_RESPONSE_TOKENS) {
+      const reducedMaxTokens = MIN_RESPONSE_TOKENS;
+      setStatus(`Retrying with a shorter reply (${reducedMaxTokens} tokens)…`);
+      return requestChatGeneration(model, messages, reducedMaxTokens, signal, deadline, rateLimitRetries);
+    }
+    throw error;
+  }
+  const request = await response.json();
+  if (typeof request.id !== "string" || !request.id) {
+    throw new Error("AI Horde did not return a request ID.");
+  }
+
+  let completed = false;
+  try {
+    while (Date.now() < deadline) {
+      const statusResponse = await fetch(
+        `${AI_HORDE_API_BASE}/generate/chat/status/${request.id}`,
+        { headers: { "Client-Agent": AI_HORDE_CLIENT_AGENT }, signal },
+      );
+      if (!statusResponse.ok) throw await getApiError(statusResponse);
+      const status = await statusResponse.json();
+      if (status.faulted) {
+        throw new Error(status.fault_reason || "The community AI worker could not complete this request.");
+      }
+      if (status.done) {
+        completed = true;
+        const generation = status.generations?.[0];
+        const content = generation?.message?.content;
+        if (typeof content !== "string" || !content.trim()) {
+          throw new Error("The community AI worker returned an empty response.");
+        }
+        return { content: content.trim(), finishReason: generation.finish_reason, maxTokens };
+      }
+      if (status.is_possible === false) {
+        throw new Error("No compatible community AI workers can handle this request right now.");
+      }
+      setStatus(status.waiting ? "Waiting for a community worker…" : "Generating response…");
+      await waitForChatPoll(signal);
+    }
+    throw new Error("The community AI queue is taking too long. Please try again later.");
+  } catch (error) {
+    if (!completed) await cancelChatRequest(request.id);
+    throw error;
+  }
+}
+
+async function requestChatResponse(messages, signal) {
+  const model = await getChatModel(signal);
+  let maxTokens = Math.min(MAX_RESPONSE_TOKENS, model.chat.max_length);
+  elements.modelName.textContent = model.name.split("/").pop();
+  elements.modelName.title = model.name;
+  const deadline = Date.now() + CHAT_TIMEOUT_MS;
+  let answer = "";
+  let requestMessages = messages;
+
+  for (let continuation = 0; continuation <= MAX_RESPONSE_CONTINUATIONS; continuation += 1) {
+    if (continuation) {
+      setStatus("Pausing briefly before completing the answer…");
+      await waitForChatPoll(signal);
+      setStatus("Completing the answer…");
+    } else {
+      setStatus(`Queueing ${model.name}…`);
+    }
+    const generation = await requestChatGeneration(model, requestMessages, maxTokens, signal, deadline);
+    maxTokens = generation.maxTokens;
+    answer = answer ? `${answer}\n\n${generation.content}` : generation.content;
+    if (generation.finishReason !== "length") return answer;
+    if (continuation === MAX_RESPONSE_CONTINUATIONS) {
+      return `${answer}\n\n> The community model repeatedly reached its reply limit. This answer may be incomplete; ask “continue” for the rest.`;
+    }
+    requestMessages = [
+      ...messages,
+      { role: "assistant", content: answer },
+      {
+        role: "user",
+        content: "Continue from the last point without repeating earlier text. Complete the requested answer concisely, including only the remaining essential information.",
+      },
+    ];
+  }
+  throw new Error("The AI could not finish the answer. Please try again.");
 }
 
 function getWeatherLocation(prompt) {
@@ -644,6 +816,7 @@ async function sendMessage(event) {
   }
   if (!chat.messages.length) chat.title = prompt.slice(0, 48) || files[0]?.name || "New chat";
   const storedPrompt = prompt || (files.length === 1 ? `Please review ${files[0].name}.` : `Please review these ${files.length} files.`);
+  while (chat.messages.at(-1)?.role === "user") chat.messages.pop();
   addChatMessage(chat, "user", storedPrompt, files, attachmentContext(files));
   elements.messageInput.value = "";
   pendingFiles = [];
@@ -672,45 +845,16 @@ async function sendMessage(event) {
       role: message.role,
       content: [message.content, message.context].filter(Boolean).join("\n\n"),
     }));
-    const response = await fetch(CHAT_API_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model: CHAT_MODEL_ID,
-        messages: [
-          { role: "system", content: SYSTEM_PROMPT },
-          ...history,
-        ],
-        stream: true,
-        max_tokens: MAX_RESPONSE_TOKENS,
-      }),
-      signal: activeController.signal,
-    });
-    if (!response.ok) {
-      let payload = {};
-      try {
-        const contentType = response.headers.get("Content-Type") || "";
-        payload = contentType.includes("json")
-          ? await response.json()
-          : { message: await response.text() };
-      } catch (error) {
-        console.warn("Free AI service error response could not be read:", error);
-      }
-      throw new Error(displayApiError(response, payload));
+    const messages = [
+      { role: "system", content: SYSTEM_PROMPT },
+      ...history,
+    ];
+    if (JSON.stringify(messages).length > MAX_PROMPT_CHARS) {
+      throw new Error(`This conversation exceeds Orbit's ${MAX_PROMPT_CHARS.toLocaleString()}-character prompt limit. Start a new chat or remove some files.`);
     }
-    const assistant = { role: "assistant", content: "" };
-    chat.messages.push(assistant);
+    const result = await requestChatResponse(messages, activeController.signal);
+    chat.messages.push({ role: "assistant", content: result });
     renderMessages();
-    const assistantRow = elements.messages.lastElementChild;
-    const assistantContent = assistantRow?.querySelector(".message-content");
-    const streamingText = document.createTextNode("");
-    assistantContent?.replaceChildren(streamingText);
-    const result = await streamResponse(response, (content) => {
-      assistant.content = content;
-      streamingText.data = content;
-    });
-    assistant.content = result;
-    if (assistantContent) assistantContent.innerHTML = markdownToHtml(result);
     persistChats();
     updateTokenMeter();
     setStatus("Ready", "ready");
@@ -726,6 +870,13 @@ async function sendMessage(event) {
       renderMessages();
       setStatus("Request failed", "error");
       showToast(error.message || "The request failed. Check your connection and try again.", true);
+    }
+    if (activeChatId === chat.id && !elements.messageInput.value.trim() && !pendingFiles.length) {
+      elements.messageInput.value = prompt;
+      pendingFiles = files;
+      renderPendingFiles();
+      resizeInput();
+      updateTokenMeter();
     }
   } finally {
     activeController = null;
@@ -805,4 +956,4 @@ elements.conversation.addEventListener("drop", (event) => {
 loadChats();
 renderChatList();
 renderMessages();
-setStatus("No-login AI", "ready");
+setStatus("AI Horde ready", "ready");
