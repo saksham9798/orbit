@@ -14,7 +14,7 @@ const CHAT_MODEL_PREFERENCES = [
   "koboldcpp/gemma-4-12B-it",
   "koboldcpp/gemma-4-E4B-it",
   "koboldcpp/Apertus-v1.5-8B",
-  "Qwen/Qwen3.8-Flash-Next",
+  
 ];
 const SYSTEM_PROMPT = "You are Orbit, a helpful assistant. Give clear, accurate answers, explain your reasoning when it helps, and say when you are unsure.";
 const WEATHER_CODE_DESCRIPTIONS = {
